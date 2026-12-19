@@ -1,0 +1,22 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "description": "Preset for the overlay repositories (renovate.json there: {\"extends\": [\"github>chiouss/zyxel-openwrt-build\"]}): move the framework, the build/ submodule and the workflows that call it, to the newest commit of its main branch",
+  "extends": ["config:recommended"],
+  "enabledManagers": ["git-submodules", "github-actions"],
+  "git-submodules": { "enabled": true },
+  "assignees": ["chiouss"],
+  "reviewers": ["chiouss"],
+  "gitIgnoredAuthors": ["41898282+github-actions[bot]@users.noreply.github.com"],
+  "packageRules": [
+    {
+      "description": "build/ and the workflows' uses: refs have to name the same framework commit, so they move in one pull request. Renovate merges it once every check passed: Verify first commits the patch series regenerated on a new OpenWrt release, then builds every device",
+      "matchPackageNames": ["/zyxel-openwrt-build/"],
+      "groupName": "framework",
+      "commitMessageTopic": "the framework",
+      "labels": ["framework"],
+      "automerge": true,
+      "platformAutomerge": false,
+      "automergeStrategy": "rebase"
+    }
+  ]
+}

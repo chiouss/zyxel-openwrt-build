@@ -1,0 +1,42 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": ["config:recommended"],
+  "enabledManagers": ["custom.regex", "github-actions"],
+  "assignees": ["chiouss"],
+  "reviewers": ["chiouss"],
+  "gitIgnoredAuthors": ["41898282+github-actions[bot]@users.noreply.github.com"],
+  "customManagers": [
+    {
+      "customType": "regex",
+      "description": "OpenWrt release the patch series applies to, once downloads.openwrt.org has it: the tag comes days earlier, and Check needs the release's buildinfo files",
+      "managerFilePatterns": ["/^openwrt\\.yml$/"],
+      "matchStrings": ["\\nrevision:\\s*v(?<currentValue>\\S+)"],
+      "depNameTemplate": "openwrt/openwrt",
+      "datasourceTemplate": "custom.openwrt-releases",
+      "versioningTemplate": "loose"
+    }
+  ],
+  "customDatasources": {
+    "openwrt-releases": {
+      "defaultRegistryUrlTemplate": "https://downloads.openwrt.org/releases/",
+      "format": "html"
+    }
+  },
+  "packageRules": [
+    {
+      "description": "Point releases of the pinned series only; moving to a new series also needs a new patch folder",
+      "matchDepNames": ["openwrt/openwrt"],
+      "extractVersion": "^(?:.*/)?(?<version>\\d+\\.\\d+\\.\\d+(?:-rc\\d+)?)/?$",
+      "allowedVersions": "/^25\\.12\\.\\d+$/",
+      "sourceUrl": "https://github.com/openwrt/openwrt",
+      "commitMessageTopic": "OpenWrt",
+      "labels": ["openwrt-release"]
+    },
+    {
+      "description": "Keep the build runner on Ubuntu 24.04, where OpenWrt 25.12 is known to build; a new host OS only brings new host compiler and Python versions",
+      "matchDatasources": ["github-runners"],
+      "matchPackageNames": ["ubuntu"],
+      "enabled": false
+    }
+  ]
+}

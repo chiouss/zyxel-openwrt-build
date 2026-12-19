@@ -1,0 +1,39 @@
+name: Pages
+
+# For overlay repositories: write the download page from the overlay's
+# releases and deploy it to GitHub Pages, along with its kernel module
+# repository when it publishes one (actions/pages-site). The overlay's
+# publish.yml does this after each release; the overlay's pages.yml calls
+# this to redeploy the site by hand, for example after editing a release.
+#
+#   jobs:
+#     pages:
+#       permissions: {contents: read, pages: write, id-token: write}
+#       uses: chiouss/zyxel-openwrt-build/.github/workflows/pages.yml@<commit of build/>
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.site.outputs.page_url }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: true
+
+      - id: site
+        uses: ./build/actions/pages-site

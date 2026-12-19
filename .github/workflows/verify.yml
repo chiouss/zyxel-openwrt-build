@@ -1,0 +1,223 @@
+name: Verify
+
+# For overlay repositories: their verify.yml calls this on pull requests,
+# including the ones Renovate opens to move the framework (build/) to a new
+# commit, for example one that bumps the OpenWrt release:
+#
+# 1. Apply the overlay's patch series to the framework's OpenWrt release
+#    like build.py does. When the pull request moves to another release,
+#    commit the regenerated series (build.py --update) as well. A commit
+#    pushed here doesn't start workflows, so the run then starts the
+#    overlay's verify.yml again on the new commit and stops.
+# 2. Build every device profile of the overlay (actions/build-device) and
+#    keep the images as run artifacts.
+# 3. Post the results as a pull request comment.
+#
+# The caller sets the triggers and the concurrency, so that closing the pull
+# request cancels a run still in progress and posts nothing:
+#
+#   on:
+#     pull_request:
+#       types: [opened, synchronize, reopened, closed]
+#     workflow_dispatch:
+#   permissions: {contents: write, pull-requests: write, actions: write}
+#   concurrency:
+#     group: verify-${{ github.head_ref || github.ref_name }}
+#     cancel-in-progress: true
+#   jobs:
+#     verify:
+#       if: github.event.action != 'closed'
+#       uses: chiouss/zyxel-openwrt-build/.github/workflows/verify.yml@<commit of build/>
+#       secrets: inherit
+
+on:
+  workflow_call:
+    secrets:
+      APK_SIGNING_KEY:
+        description: Signs the kernel modules of overlays that publish them (kmods_key)
+        required: false
+
+permissions:
+  contents: write
+  pull-requests: write
+  actions: write
+
+env:
+  SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+  BRANCH: ${{ github.head_ref || github.ref_name }}
+  BASE: ${{ github.event.pull_request.base.ref || github.event.repository.default_branch }}
+  # Pull requests from forks get a read-only token: no commits, no comment.
+  SAME_REPO: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+  GH_TOKEN: ${{ github.token }}
+
+jobs:
+  patches:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      ok: ${{ steps.check.outputs.ok }}
+      pushed: ${{ steps.push.outputs.pushed }}
+      revision: ${{ steps.rev.outputs.new }}
+      devices: ${{ steps.rev.outputs.devices }}
+    steps:
+      # The runner context isn't available in a job's env.
+      - name: Set up the work paths
+        run: |
+          echo "OPENWRT_WORK=$RUNNER_TEMP/work" >> "$GITHUB_ENV"
+          echo "REPORT_FILE=$RUNNER_TEMP/report/report.md" >> "$GITHUB_ENV"
+          python3 -c 'import yaml' 2>/dev/null || sudo apt-get install -yq python3-yaml
+
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.SHA }}
+          submodules: true
+
+      - name: Compare the release with ${{ env.BASE }}
+        id: rev
+        run: |
+          git fetch -q --depth 1 origin "$BASE"
+          if fw=$(git rev-parse -q --verify FETCH_HEAD:build); then
+            git -C build cat-file -e "$fw^{commit}" 2>/dev/null || git -C build fetch -q --depth 1 origin "$fw"
+            old=$(git -C build show "$fw:openwrt.yml" | sed -n 's/^revision:[[:space:]]*//p')
+          else
+            # The base branch doesn't use the framework yet.
+            old=$(git show FETCH_HEAD:config.yml | sed -n 's/^revision:[[:space:]]*//p')
+          fi
+          new=$(sed -n 's/^revision:[[:space:]]*//p' build/openwrt.yml)
+          echo "OpenWrt release: $old on $BASE, $new here"
+          echo "old=$old" >> "$GITHUB_OUTPUT"
+          echo "new=$new" >> "$GITHUB_OUTPUT"
+          echo "devices=$(python3 build/scripts/overlay.py devices)" >> "$GITHUB_OUTPUT"
+          echo "folders=$(python3 -c 'import sys, yaml; print(" ".join(yaml.safe_load(open("overlay.yml"))["patch_folders"]))')" >> "$GITHUB_OUTPUT"
+
+      - name: Apply the patches
+        id: check
+        run: |
+          if python3 build/scripts/openwrt_release.py check-patches "${{ steps.rev.outputs.old }}"; then
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+          fi
+          cat "$REPORT_FILE" >> "$GITHUB_STEP_SUMMARY"
+          # Without a release bump, check the series as committed.
+          if [ "${{ steps.rev.outputs.old }}" = "${{ steps.rev.outputs.new }}" ]; then
+            git checkout -- ${{ steps.rev.outputs.folders }}
+          fi
+
+      - name: Commit the follow-up changes
+        id: push
+        if: env.SAME_REPO == 'true'
+        run: |
+          git add -A ${{ steps.rev.outputs.folders }}
+          if git diff --cached --quiet; then
+            echo "Nothing to commit"
+            exit 0
+          fi
+          git diff --cached --stat
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -q -m "Follow OpenWrt ${{ steps.rev.outputs.new }} in the patches" \
+            -m "Patch series regenerated on the new tag (build.py --update)."
+          git push origin "HEAD:refs/heads/$BRANCH"
+          gh workflow run verify.yml --ref "$BRANCH"
+          echo "pushed=true" >> "$GITHUB_OUTPUT"
+          echo "Pushed $(git rev-parse --short HEAD), verifying it in a new run" >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: report
+          path: ${{ runner.temp }}/report/
+          if-no-files-found: ignore
+
+      - name: Fail when patches need work
+        if: steps.check.outputs.ok != 'true' && steps.push.outputs.pushed != 'true'
+        run: exit 1
+
+  build:
+    needs: patches
+    if: needs.patches.outputs.ok == 'true' && needs.patches.outputs.pushed != 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        profile: ${{ fromJSON(needs.patches.outputs.devices) }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.SHA }}
+          submodules: true
+
+      # Pull requests from forks get no secrets: their images trust a
+      # throwaway key, and Publish doesn't reuse them.
+      - uses: ./build/actions/build-device
+        with:
+          profile: ${{ matrix.profile }}
+          signing-key: ${{ secrets.APK_SIGNING_KEY }}
+
+      - name: Record the result
+        if: always()
+        run: |
+          mkdir -p "$RUNNER_TEMP/status"
+          echo "${{ job.status }}" > "$RUNNER_TEMP/status/${{ matrix.profile }}"
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: status-${{ matrix.profile }}
+          path: ${{ runner.temp }}/status/
+
+  report:
+    needs: [patches, build]
+    if: ${{ !cancelled() && needs.patches.outputs.pushed != 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: results
+          pattern: "{report,status-*}"
+          merge-multiple: true
+
+      - name: Comment on the pull request
+        if: env.SAME_REPO == 'true'
+        env:
+          DEVICES: ${{ needs.patches.outputs.devices }}
+        run: |
+          run_url="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          {
+            echo "## Verify \`${SHA:0:8}\`"
+            echo
+            if [ "${{ needs.patches.outputs.ok }}" = "true" ]; then
+              echo "| Device | Build |"
+              echo "|---|---|"
+              for p in $(jq -r '.[]' <<< "$DEVICES"); do
+                s=$(cat "results/$p" 2>/dev/null || echo "not run")
+                case "$s" in success) s="✅ built";; failure) s="❌ failed";; esac
+                echo "| \`$p\` | $s |"
+              done
+              echo
+              echo "Images are the artifacts of [this run]($run_url) (kept 30 days)."
+            else
+              echo "❌ Patches don't apply, nothing was built. Details in [the run]($run_url)."
+            fi
+            echo
+            cat results/report.md 2>/dev/null || true
+          } > comment.md
+
+          if [ "${{ github.event_name }}" = pull_request ]; then
+            pr="${{ github.event.pull_request.number }}"
+          else
+            pr=$(gh api "repos/${{ github.repository }}/pulls?head=${{ github.repository_owner }}:$BRANCH&state=open" --jq '.[0].number // empty')
+          fi
+          if [ -z "$pr" ]; then
+            echo "No open pull request for $BRANCH"
+            cat comment.md >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          # A new comment each time, so the result shows up as a notification.
+          gh api "repos/${{ github.repository }}/issues/$pr/comments" -F body=@comment.md >/dev/null
+          echo "Commented on #$pr"

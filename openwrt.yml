@@ -1,0 +1,6 @@
+# The OpenWrt release every overlay builds on. Renovate (renovate.json)
+# bumps the revision once downloads.openwrt.org has the release; the overlays
+# follow when Renovate moves their build/ submodule to that commit.
+repo: https://github.com/openwrt/openwrt.git
+branch: openwrt-25.12
+revision: v25.12.6

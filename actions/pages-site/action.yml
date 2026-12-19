@@ -1,0 +1,56 @@
+name: Deploy the Pages site
+description: >-
+  Write the download page from the overlay's releases and deploy it to
+  GitHub Pages. With kmods_key in overlay.yml, the site also carries the
+  kernel module repository the images install kmod-* packages from, and the
+  key it is signed with. Needs GH_TOKEN; the job needs pages: write and
+  id-token: write and the github-pages environment.
+
+outputs:
+  page_url:
+    description: URL of the deployed site
+    value: ${{ steps.deploy.outputs.page_url }}
+
+runs:
+  using: composite
+  steps:
+    - name: Write the download page
+      shell: bash
+      run: |
+        python3 -c 'import yaml' 2>/dev/null || sudo apt-get install -yq python3-yaml
+        python3 build/scripts/pages_index.py site
+        key=$(python3 build/scripts/overlay.py get kmods_key)
+        if [ -n "$key" ]; then
+          cp "$key" site/
+        fi
+        echo "KMODS_KEY=$key" >> "$GITHUB_ENV"
+
+    - name: Unpack the kernel modules
+      if: env.KMODS_KEY != ''
+      shell: bash
+      run: |
+        # A deployment replaces the whole site, so the kernel modules come
+        # from the releases each time: the kmods-*.tar.gz of each kernel,
+        # from its newest release, unpacked to
+        # targets/<target>/<subtarget>/kmods/<kernel>/.
+        mkdir -p kmods
+        # Newest release first; an older release's tarball of the same
+        # kernel is skipped.
+        gh api "repos/$GITHUB_REPOSITORY/releases?per_page=30" \
+          --jq '.[] | select(.draft | not) | .tag_name as $t | .assets[]
+                | select(.name | test("^kmods-.*\\.tar\\.gz$")) | "\($t) \(.name)"' |
+        while read -r tag name; do
+          [ -e "kmods/$name" ] && continue
+          gh release download "$tag" --repo "$GITHUB_REPOSITORY" --pattern "$name" --dir kmods
+          tar -C site -xzf "kmods/$name"
+          echo "$name from $tag"
+        done
+        find site/targets -name packages.adb 2>/dev/null || echo "No kernel modules yet"
+        du -sh site
+
+    - uses: actions/upload-pages-artifact@v5
+      with:
+        path: site
+
+    - id: deploy
+      uses: actions/deploy-pages@v5

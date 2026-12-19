@@ -1,0 +1,165 @@
+name: Check
+
+# Runs on the framework's own pull requests, including the ones Renovate
+# opens when downloads.openwrt.org has a new point release (renovate.json):
+#
+# 1. When the pull request moves openwrt.yml to another release, make the
+#    feed revisions and release.yml follow it (from the tag's
+#    feeds.conf.default) and commit that. A commit pushed here doesn't start
+#    workflows, so the run then starts itself again on the new commit and
+#    stops.
+# 2. Lint the Python scripts.
+# 3. Apply each overlay's patch series to the release, to show ahead of the
+#    overlays' own pull requests whether they still apply. This doesn't fail
+#    the check: an overlay's Verify regenerates its series, or shows what
+#    needs work, once Renovate moves its build/ to the merged commit.
+# 4. Post the results as a pull request comment.
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+  actions: write
+
+concurrency:
+  group: check-${{ github.head_ref || github.ref_name }}
+  cancel-in-progress: true
+
+env:
+  SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+  BRANCH: ${{ github.head_ref || github.ref_name }}
+  BASE: ${{ github.event.pull_request.base.ref || github.event.repository.default_branch }}
+  SAME_REPO: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+  GH_TOKEN: ${{ github.token }}
+  # The overlay repositories built on this framework.
+  OVERLAYS: chiouss/zyxel-openwrt chiouss/zyxel-openwrt-nxc2500
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Set up the work paths
+        run: |
+          echo "OPENWRT_WORK=$RUNNER_TEMP/work" >> "$GITHUB_ENV"
+          python3 -c 'import yaml' 2>/dev/null || sudo apt-get install -yq python3-yaml
+
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.SHA }}
+          path: build
+
+      - name: Compare the release with ${{ env.BASE }}
+        id: rev
+        working-directory: build
+        run: |
+          git fetch -q --depth 1 origin "$BASE"
+          old=$(git show FETCH_HEAD:openwrt.yml 2>/dev/null | sed -n 's/^revision:[[:space:]]*//p')
+          new=$(sed -n 's/^revision:[[:space:]]*//p' openwrt.yml)
+          echo "OpenWrt release: ${old:-none} on $BASE, $new here"
+          echo "old=${old:-$new}" >> "$GITHUB_OUTPUT"
+          echo "new=$new" >> "$GITHUB_OUTPUT"
+
+      - name: Follow the release in the feeds and release.yml
+        if: steps.rev.outputs.old != steps.rev.outputs.new
+        working-directory: build
+        run: OVERLAY=$RUNNER_TEMP/none python3 scripts/openwrt_release.py sync "${{ steps.rev.outputs.old }}"
+
+      - name: Commit the follow-up changes
+        id: push
+        if: env.SAME_REPO == 'true'
+        working-directory: build
+        run: |
+          git add -A profiles
+          if git diff --cached --quiet; then
+            echo "Nothing to commit"
+            exit 0
+          fi
+          git diff --cached --stat
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -q -m "Follow OpenWrt ${{ steps.rev.outputs.new }} in the feeds and release.yml" \
+            -m "Feed revisions from the release tag's feeds.conf.default."
+          git push origin "HEAD:refs/heads/$BRANCH"
+          gh workflow run check.yml --ref "$BRANCH"
+          echo "pushed=true" >> "$GITHUB_OUTPUT"
+          echo "Pushed $(git rev-parse --short HEAD), checking it in a new run" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Lint
+        if: steps.push.outputs.pushed != 'true'
+        working-directory: build
+        run: pipx run ruff check .
+
+      - name: Apply the overlays' patches
+        if: steps.push.outputs.pushed != 'true'
+        run: |
+          report=$RUNNER_TEMP/comment.md
+          {
+            echo "## Check \`${SHA:0:8}\`"
+            echo
+            echo "OpenWrt \`${{ steps.rev.outputs.new }}\`$( [ "${{ steps.rev.outputs.old }}" != "${{ steps.rev.outputs.new }}" ] && echo " (from \`${{ steps.rev.outputs.old }}\`)")."
+          } > "$report"
+          diff_file=$OPENWRT_WORK/config-diff.txt
+          if [ -s "$diff_file" ]; then
+            {
+              echo
+              echo "### config.buildinfo changes"
+              echo
+              echo "Check whether \`profiles/release.yml\` has to follow these:"
+              echo
+              echo "<details><summary>diff</summary>"
+              echo
+              echo '```diff'
+              cat "$diff_file"
+              echo '```'
+              echo
+              echo "</details>"
+            } >> "$report"
+          fi
+          for repo in $OVERLAYS; do
+            dir=$RUNNER_TEMP/overlays/${repo#*/}
+            git clone -q --depth 1 "https://github.com/$repo" "$dir"
+            # The patches as the overlay's main has them, made against the
+            # release its build/ pins.
+            old=$(git -C "$dir" ls-tree HEAD build | awk '{print $3}')
+            if [ -n "$old" ]; then
+              git -C build fetch -q --depth 1 origin "$old" 2>/dev/null || true
+              old=$(git -C build show "$old:openwrt.yml" 2>/dev/null | sed -n 's/^revision:[[:space:]]*//p')
+            else
+              old=$(sed -n 's/^revision:[[:space:]]*//p' "$dir/config.yml" 2>/dev/null)
+            fi
+            if [ ! -f "$dir/overlay.yml" ]; then
+              echo "$repo has no overlay.yml yet, skipping"
+              continue
+            fi
+            echo "::group::$repo"
+            OVERLAY=$dir REPORT_FILE=$RUNNER_TEMP/report-${repo#*/}.md \
+              python3 build/scripts/openwrt_release.py check-patches "${old:-${{ steps.rev.outputs.new }}}" || true
+            echo "::endgroup::"
+            {
+              echo
+              echo "### [$repo](https://github.com/$repo)"
+              echo
+              sed '1d' "$RUNNER_TEMP/report-${repo#*/}.md"
+            } >> "$report"
+          done
+          cat "$report" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Comment on the pull request
+        if: env.SAME_REPO == 'true' && steps.push.outputs.pushed != 'true'
+        run: |
+          if [ "${{ github.event_name }}" = pull_request ]; then
+            pr="${{ github.event.pull_request.number }}"
+          else
+            pr=$(gh api "repos/${{ github.repository }}/pulls?head=${{ github.repository_owner }}:$BRANCH&state=open" --jq '.[0].number // empty')
+          fi
+          if [ -z "$pr" ]; then
+            echo "No open pull request for $BRANCH"
+            exit 0
+          fi
+          gh api "repos/${{ github.repository }}/issues/$pr/comments" -F body=@"$RUNNER_TEMP/comment.md" >/dev/null
+          echo "Commented on #$pr"

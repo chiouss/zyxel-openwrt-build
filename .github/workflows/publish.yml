@@ -1,0 +1,308 @@
+name: Publish
+
+# For overlay repositories: build every device profile of the overlay
+# (actions/build-device), publish the images (and the kernel modules, for an
+# overlay with kmods_key) as a GitHub release and update GitHub Pages
+# (actions/pages-site). Only a run where all devices built publishes
+# anything.
+#
+# The caller sets the triggers: a push to main that changes the image inputs
+# (below), or a daily schedule. On a schedule the run publishes only when the
+# image inputs changed since the latest release; a push or a run by hand
+# always publishes. A newer run should cancel one still in progress:
+#
+#   on:
+#     push: {branches: [main], paths: [build, overlay.yml, "patches-*/**", "profiles/**", ...]}
+#     # or: schedule: [{cron: "0 18 * * *"}]
+#     workflow_dispatch:
+#   concurrency: {group: publish, cancel-in-progress: true}
+#   jobs:
+#     publish:
+#       permissions: {contents: write, pull-requests: read, actions: read, pages: write, id-token: write}
+#       uses: chiouss/zyxel-openwrt-build/.github/workflows/publish.yml@<commit of build/>
+#       secrets: inherit
+#
+# The image inputs are the framework (build/), overlay.yml, the patch
+# folders, profiles, feeds and keys (scripts/overlay.py inputs). When they
+# are the same as in the commit the pull request's Verify run built, its
+# images are published instead of building them again; an earlier Publish
+# run's images are reused the same way. The overlay's workflows have to be
+# named verify.yml and publish.yml for this.
+
+on:
+  workflow_call:
+    secrets:
+      APK_SIGNING_KEY:
+        description: Signs the kernel modules of overlays that publish them (kmods_key)
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ github.token }}
+    outputs:
+      publish: ${{ steps.check.outputs.publish }}
+      devices: ${{ steps.overlay.outputs.devices }}
+      inputs: ${{ steps.overlay.outputs.inputs }}
+      kmods: ${{ steps.overlay.outputs.kmods }}
+      install: ${{ steps.overlay.outputs.install }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: true
+
+      - name: Read the overlay
+        id: overlay
+        run: |
+          python3 -c 'import yaml' 2>/dev/null || sudo apt-get install -yq python3-yaml
+          echo "devices=$(python3 build/scripts/overlay.py devices)" >> "$GITHUB_OUTPUT"
+          echo "inputs=$(python3 build/scripts/overlay.py inputs)" >> "$GITHUB_OUTPUT"
+          echo "kmods=$([ -n "$(python3 build/scripts/overlay.py get kmods_key)" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+          echo "install=$(python3 build/scripts/overlay.py get install | tr '\n' ' ')" >> "$GITHUB_OUTPUT"
+          cat "$GITHUB_OUTPUT"
+
+      - name: Check for changes since the latest release
+        id: check
+        env:
+          INPUTS: ${{ steps.overlay.outputs.inputs }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" != schedule ]; then
+            echo "Run by $GITHUB_EVENT_NAME, publishing"
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          tag=$(gh release view --json tagName --jq .tagName 2>/dev/null || true)
+          if [ -z "$tag" ] || ! git fetch -q --depth 1 origin "refs/tags/$tag:refs/tags/$tag"; then
+            echo "No release to compare with, publishing"
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # A release made before the framework split had config.yml and
+          # build.py instead of build/ and overlay.yml: they differ, so the
+          # first scheduled run after the split publishes.
+          if git diff --quiet "$tag" HEAD -- $INPUTS; then
+            echo "Nothing that goes into the images changed since $tag"
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "The images changed since $tag, publishing"
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  reuse:
+    needs: changes
+    if: needs.changes.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+      actions: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      INPUTS: ${{ needs.changes.outputs.inputs }}
+      DEVICES: ${{ needs.changes.outputs.devices }}
+      KMODS: ${{ needs.changes.outputs.kmods }}
+    outputs:
+      run-id: ${{ steps.find.outputs.run-id }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Find a run that built these images
+        id: find
+        run: |
+          # Only the files that go into the images need to match: main may
+          # have moved on with workflow or README changes in the meantime.
+          read -ra inputs <<< "$INPUTS"
+          profiles=$(jq -r '.[]' <<< "$DEVICES")
+          # With kernel modules, the images and the kernel modules of the
+          # same build, signed with APK_SIGNING_KEY.
+          want=$profiles
+          [ "$KMODS" = true ] && want=$( (echo "$profiles"; sed 's/^/kmods-/' <<< "$profiles") )
+
+          # Candidates, best first: the Verify runs of the merged pull
+          # request's head, then earlier Publish runs (a release that failed
+          # after its builds, for example).
+          candidates=()
+          pr=$(gh api "repos/$REPO/commits/$GITHUB_SHA/pulls" \
+            --jq '[.[] | select(.merged_at != null)][0] | select(.) | "\(.number) \(.head.sha)"' || true)
+          if [ -n "$pr" ]; then
+            read -r number head <<< "$pr"
+            git fetch -q --depth 1 origin "refs/pull/$number/head" || true
+            for run in $(gh api "repos/$REPO/actions/workflows/verify.yml/runs?head_sha=$head&status=success&per_page=20" \
+                           --jq '.workflow_runs[].id'); do
+              candidates+=("$run $head Verify-#$number")
+            done
+          fi
+          while read -r run sha; do
+            [ -n "$run" ] && candidates+=("$run $sha Publish")
+          done < <(gh api "repos/$REPO/actions/workflows/publish.yml/runs?per_page=10" \
+                     --jq ".workflow_runs[] | select(.id != $GITHUB_RUN_ID) | \"\\(.id) \\(.head_sha)\"")
+
+          for c in "${candidates[@]}"; do
+            read -r run sha what <<< "$c"
+            git cat-file -e "$sha^{commit}" 2>/dev/null || git fetch -q --depth 1 origin "$sha" || continue
+            if ! git diff --quiet "$sha" "$GITHUB_SHA" -- "${inputs[@]}"; then
+              echo "$what run $run built ${sha::7}, which has other image inputs"
+              continue
+            fi
+            have=$(gh api "repos/$REPO/actions/runs/$run/artifacts?per_page=100" \
+              --jq '.artifacts[] | select(.expired | not) | .name')
+            if [ -n "$(comm -23 <(sort <<< "$want") <(sort <<< "$have"))" ]; then
+              echo "$what run $run doesn't have every device's images$([ "$KMODS" = true ] && echo " and kernel modules")"
+              continue
+            fi
+            echo "Reusing the images of $what run $run (built ${sha::7})"
+            echo "run-id=$run" >> "$GITHUB_OUTPUT"
+            echo "Images from [$what run $run](${{ github.server_url }}/$REPO/actions/runs/$run)" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          done
+          echo "No earlier run built these images, building"
+
+  build:
+    needs: [changes, reuse]
+    if: needs.reuse.result == 'success' && needs.reuse.outputs.run-id == ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        profile: ${{ fromJSON(needs.changes.outputs.devices) }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: true
+
+      - uses: ./build/actions/build-device
+        with:
+          profile: ${{ matrix.profile }}
+          retention-days: 7
+          signing-key: ${{ secrets.APK_SIGNING_KEY }}
+          require-signing-key: true
+
+  release:
+    needs: [changes, reuse, build]
+    if: >-
+      !cancelled() && (needs.build.result == 'success' ||
+      (needs.build.result == 'skipped' && needs.reuse.outputs.run-id != ''))
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      actions: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      INPUTS: ${{ needs.changes.outputs.inputs }}
+      DEVICES: ${{ needs.changes.outputs.devices }}
+      KMODS: ${{ needs.changes.outputs.kmods }}
+      INSTALL: ${{ needs.changes.outputs.install }}
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: true
+
+      - name: Download the images built here
+        if: needs.reuse.outputs.run-id == ''
+        uses: actions/download-artifact@v8
+        with:
+          path: artifacts
+
+      - name: Download the images of the earlier run
+        if: needs.reuse.outputs.run-id != ''
+        uses: actions/download-artifact@v8
+        with:
+          path: artifacts
+          run-id: ${{ needs.reuse.outputs.run-id }}
+          github-token: ${{ github.token }}
+
+      - name: Name the release
+        id: tag
+        run: |
+          # GITHUB_TOKEN may not create a tag on a commit whose workflow
+          # files differ from main's ("Resource not accessible by
+          # integration"), so when main has moved on since this run started,
+          # tag main instead. The images are the same as long as their
+          # inputs are; a merge that changes them cancels this run.
+          git fetch -q --depth 1 origin "${{ github.event.repository.default_branch }}"
+          target=$(git rev-parse FETCH_HEAD)
+          git cat-file -e "$GITHUB_SHA^{commit}" 2>/dev/null || git fetch -q --depth 1 origin "$GITHUB_SHA"
+          if ! git diff --quiet "$GITHUB_SHA" "$target" -- $INPUTS; then
+            echo "::error::main (${target::7}) has other image inputs than ${GITHUB_SHA::7}; its own run publishes them"
+            exit 1
+          fi
+          [ "$target" = "$GITHUB_SHA" ] || echo "main moved on to ${target::7} without image changes, tagging it"
+          revision=$(sed -n 's/^revision:[[:space:]]*//p' build/openwrt.yml)
+          tag="$revision-$(date -u +%Y%m%d)-${target::7}"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "target=$target" >> "$GITHUB_OUTPUT"
+          echo "revision=$revision" >> "$GITHUB_OUTPUT"
+
+      - name: Collect the images
+        run: |
+          # Keep each device's own files: the manifest and buildinfo files
+          # are per subtarget and would collide between devices.
+          mkdir release
+          for profile in $(jq -r '.[]' <<< "$DEVICES"); do
+            find "artifacts/$profile" -maxdepth 1 -type f -name "*${profile}*" ! -name '*.manifest' \
+              -exec cp {} release/ \;
+          done
+          # The kernel modules, one tarball per kernel; Pages unpacks them.
+          if [ "$KMODS" = true ]; then
+            cp artifacts/kmods-*/kmods-*.tar.gz release/
+          fi
+          (cd release && sha256sum -- * > sha256sums)
+          ls -l release
+
+      - name: Create the release
+        run: |
+          tag="${{ steps.tag.outputs.tag }}"
+          target="${{ steps.tag.outputs.target }}"
+          {
+            echo "Images for OpenWrt \`${{ steps.tag.outputs.revision }}\` with this overlay at ${target::7}."
+            echo
+            # The supported models, as the README lists them.
+            echo "Supported models:"
+            sed -n '/supported models:$/,/^$/{/^- /p}' README.md
+            echo
+            echo "Check the downloads against \`sha256sums\`. $INSTALL"
+            if [ "$KMODS" = true ]; then
+              echo "The \`kmods-*\` tarball holds the kernel modules of this kernel, which the image"
+              echo "installs from the repository on GitHub Pages."
+            fi
+          } > notes.md
+          gh release create "$tag" release/* --target "$target" \
+            --title "OpenWrt ${{ steps.tag.outputs.revision }} ($(date -u +%Y-%m-%d), ${target::7})" \
+            --notes-file notes.md
+
+  pages:
+    needs: release
+    # The release job runs after a skipped build job (images reused), and a
+    # job whose dependencies include a skipped job is skipped by default.
+    if: ${{ !cancelled() && needs.release.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.site.outputs.page_url }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: true
+
+      - id: site
+        uses: ./build/actions/pages-site
