@@ -90,6 +90,24 @@ jobs:
           echo "devices=$(python3 build/scripts/overlay.py devices)" >> "$GITHUB_OUTPUT"
           echo "folders=$(python3 -c 'import sys, yaml; print(" ".join(yaml.safe_load(open("overlay.yml"))["patch_folders"]))')" >> "$GITHUB_OUTPUT"
 
+          # What this pull request changes in the framework, for the comment:
+          # Renovate names the new commit only by its hash.
+          head=$(git rev-parse HEAD:build)
+          mkdir -p "$(dirname "$REPORT_FILE")"
+          out=$(dirname "$REPORT_FILE")/framework.md
+          if [ -n "$fw" ] && [ "$fw" != "$head" ]; then
+            fw_repo=$(git -C build remote get-url origin | sed -E 's#^https://github.com/##; s#\.git$##')
+            {
+              [ "$old" != "$new" ] && echo "**OpenWrt \`$old\` → \`$new\`**" && echo
+              echo "Framework [\`${fw::7}\` → \`${head::7}\`](https://github.com/$fw_repo/compare/$fw...$head):"
+              echo
+              gh api "repos/$fw_repo/compare/$fw...$head" \
+                --jq '.commits[] | "- [`\(.sha[:7])`](\(.html_url)) \(.commit.message | split("\n")[0])"' || true
+              echo
+            } > "$out"
+            cat "$out"
+          fi
+
       - name: Apply the patches
         id: check
         run: |
@@ -191,6 +209,7 @@ jobs:
           {
             echo "## Verify \`${SHA:0:8}\`"
             echo
+            cat results/framework.md 2>/dev/null || true
             if [ "${{ needs.patches.outputs.ok }}" = "true" ]; then
               echo "| Device | Build |"
               echo "|---|---|"
