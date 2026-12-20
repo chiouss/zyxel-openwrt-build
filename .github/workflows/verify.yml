@@ -221,3 +221,18 @@ jobs:
           # A new comment each time, so the result shows up as a notification.
           gh api "repos/${{ github.repository }}/issues/$pr/comments" -F body=@comment.md >/dev/null
           echo "Commented on #$pr"
+
+      - name: Delete the run waiting for approval
+        # The follow-up commit pushed by an earlier run of this workflow
+        # also starts a pull_request run, which GitHub holds for approval
+        # because github-actions[bot] pushed it. This run, started by
+        # workflow_dispatch on that commit, already does what it would, so
+        # delete it rather than leave it pending on the pull request (where
+        # it also keeps Renovate from merging).
+        if: ${{ !cancelled() && env.SAME_REPO == 'true' && github.event_name == 'workflow_dispatch' }}
+        run: |
+          for id in $(gh api "repos/${{ github.repository }}/actions/runs?head_sha=$SHA&status=action_required" \
+                        --jq '.workflow_runs[].id'); do
+            gh api -X DELETE "repos/${{ github.repository }}/actions/runs/$id"
+            echo "Deleted run $id, which waited for approval"
+          done
