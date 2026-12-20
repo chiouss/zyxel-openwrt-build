@@ -67,7 +67,7 @@ jobs:
       - name: Follow the release in the feeds and release.yml
         if: steps.rev.outputs.old != steps.rev.outputs.new
         working-directory: build
-        run: OVERLAY=$RUNNER_TEMP/none python3 scripts/openwrt_release.py sync "${{ steps.rev.outputs.old }}"
+        run: OVERLAY=$RUNNER_TEMP/none python3 scripts/openwrt_release.py sync
 
       - name: Commit the follow-up changes
         id: push
@@ -95,6 +95,7 @@ jobs:
         run: pipx run ruff check .
 
       - name: Apply the overlays' patches
+        id: overlays
         if: steps.push.outputs.pushed != 'true'
         run: |
           report=$RUNNER_TEMP/comment.md
@@ -103,33 +104,7 @@ jobs:
             echo
             echo "OpenWrt \`${{ steps.rev.outputs.new }}\`$( [ "${{ steps.rev.outputs.old }}" != "${{ steps.rev.outputs.new }}" ] && echo " (from \`${{ steps.rev.outputs.old }}\`)")."
           } > "$report"
-          diff_file=$OPENWRT_WORK/config-diff.txt
-          missing=$OPENWRT_WORK/config-diff-missing.txt
-          if [ -s "$missing" ]; then
-            {
-              echo
-              echo "### config.buildinfo changes"
-              echo
-              echo "Not compared: downloads.openwrt.org doesn't have \`$(cat "$missing")\` yet. Run Check again"
-              echo "(Actions > Check > Run workflow on this branch) once it does, to see whether"
-              echo "\`profiles/release.yml\` has to follow it."
-            } >> "$report"
-          elif [ -s "$diff_file" ]; then
-            {
-              echo
-              echo "### config.buildinfo changes"
-              echo
-              echo "Check whether \`profiles/release.yml\` has to follow these:"
-              echo
-              echo "<details><summary>diff</summary>"
-              echo
-              echo '```diff'
-              cat "$diff_file"
-              echo '```'
-              echo
-              echo "</details>"
-            } >> "$report"
-          fi
+          targets=()
           for repo in $OVERLAYS; do
             dir=$RUNNER_TEMP/overlays/${repo#*/}
             git clone -q --depth 1 "https://github.com/$repo" "$dir"
@@ -146,6 +121,12 @@ jobs:
               echo "$repo has no overlay.yml yet, skipping"
               continue
             fi
+            # The targets of its devices; an overlay with its own kernel
+            # module repository doesn't need the release's.
+            own=$(OVERLAY=$dir python3 build/scripts/overlay.py get kmods_key)
+            for t in $(OVERLAY=$dir python3 build/scripts/overlay.py targets); do
+              targets+=("$t${own:+:own-kmods}")
+            done
             echo "::group::$repo"
             OVERLAY=$dir REPORT_FILE=$RUNNER_TEMP/report-${repo#*/}.md \
               python3 build/scripts/openwrt_release.py check-patches "${old:-${{ steps.rev.outputs.new }}}" || true
@@ -157,6 +138,15 @@ jobs:
               sed '1d' "$RUNNER_TEMP/report-${repo#*/}.md"
             } >> "$report"
           done
+
+          # The release on downloads.openwrt.org, for those targets.
+          echo "::group::downloads.openwrt.org"
+          if OVERLAY=$RUNNER_TEMP/none REPORT_FILE=$RUNNER_TEMP/release-files.md \
+               python3 build/scripts/openwrt_release.py release-files "${{ steps.rev.outputs.old }}" "${targets[@]}"; then
+            echo "published=true" >> "$GITHUB_OUTPUT"
+          fi
+          echo "::endgroup::"
+          { echo; cat "$RUNNER_TEMP/release-files.md"; } >> "$report"
           cat "$report" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Comment on the pull request
@@ -188,3 +178,9 @@ jobs:
             gh api -X DELETE "repos/${{ github.repository }}/actions/runs/$id"
             echo "Deleted run $id, which waited for approval"
           done
+
+      - name: Fail while the release isn't on downloads.openwrt.org
+        if: steps.push.outputs.pushed != 'true' && steps.overlays.outputs.published != 'true'
+        run: |
+          echo "::error::downloads.openwrt.org doesn't have every target's config.buildinfo and kmods yet, see the comment"
+          exit 1

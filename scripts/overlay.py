@@ -3,6 +3,8 @@
 
 overlay.py devices      the device profiles (a JSON list): the overlay's
                         profiles that set "profile"
+overlay.py targets      the target/subtarget of each device profile, one
+                        per line
 overlay.py get KEY      a value from overlay.yml, empty when it isn't set
 overlay.py inputs       the paths whose contents go into the images: the
                         framework submodule and the overlay's config,
@@ -35,6 +37,14 @@ def devices():
     return out
 
 
+def targets():
+    out = []
+    for stem in devices():
+        p = yaml.safe_load((overlay_dir / "profiles" / f"{stem}.yml").read_text())
+        out.append(f"{p['target']}/{p['subtarget']}")
+    return sorted(set(out))
+
+
 def inputs():
     paths = [framework_dir.relative_to(overlay_dir).as_posix(), "overlay.yml"]
     paths += settings().get("patch_folders", [])
@@ -49,6 +59,8 @@ def main():
     elif cmd == "get" and len(args) == 1:
         v = settings().get(args[0])
         print("" if v is None else str(v).strip())
+    elif cmd == "targets" and not args:
+        print("\n".join(targets()))
     elif cmd == "inputs" and not args:
         print(" ".join(inputs()))
     else:

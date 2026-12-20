@@ -1,11 +1,18 @@
 #!/usr/bin/env python3
 """Helpers for moving the overlay to a new OpenWrt point release.
 
-sync [OLD]            make the feed revisions in profiles/openwrt-feeds.yml
+sync                  make the feed revisions in profiles/openwrt-feeds.yml
                       and the release in profiles/release.yml follow the
                       revision in openwrt.yml, from the feeds.conf.default
-                      the release tag pins; with OLD, also diff the
-                      release's config.buildinfo against OLD's (framework)
+                      the release tag pins (framework)
+release-files OLD TARGET...
+                      check that downloads.openwrt.org has the release's
+                      config.buildinfo and kmods repository of every
+                      TARGET (target/subtarget; target/subtarget:own-kmods
+                      for an overlay with its own kmods repository, which
+                      needs no kmods), and diff its shared
+                      options against OLD's; writes a Markdown report and
+                      fails while any is missing (framework)
 check-patches [OLD]   apply an overlay's patch series to the revision the
                       way build.py does, regenerate it when everything
                       applies and write a Markdown report; OLD is the
@@ -33,9 +40,10 @@ overlay_file = overlay_dir / "overlay.yml"
 feeds_file = framework_dir / "profiles" / "openwrt-feeds.yml"
 release_file = framework_dir / "profiles" / "release.yml"
 downloads = "https://downloads.openwrt.org/releases"
-# Any target of the release carries the same feeds.buildinfo and a
-# config.buildinfo with the shared options release.yml is based on.
-buildinfo_target = "targets/mediatek/filogic"
+# Every target's config.buildinfo has the options release.yml is based on,
+# next to the ones that select the target and its devices; sync follows
+# CONFIG_VERSION_REPO itself.
+target_option = re.compile(r"CONFIG_TARGET_|^CONFIG_VERSION_REPO=")
 
 work = Path(os.environ.get("OPENWRT_WORK", overlay_dir / "ci-work"))
 report_file = Path(os.environ.get("REPORT_FILE", work / "report.md"))
@@ -72,8 +80,18 @@ def fetch(url):
         return r.read().decode()
 
 
-def buildinfo(tag, name):
-    return fetch(f"{downloads}/{tag.lstrip('v')}/{buildinfo_target}/{name}")
+def target_url(tag, target):
+    return f"{downloads}/{tag.lstrip('v')}/targets/{target}"
+
+
+def published(url):
+    try:
+        fetch(url)
+    except urllib.error.HTTPError as e:
+        if e.code != 404:
+            raise
+        return False
+    return True
 
 
 def feeds_conf(tag):
@@ -87,7 +105,7 @@ def feeds_conf(tag):
     return fetch(f"https://raw.githubusercontent.com/{m.group(1)}/{tag}/feeds.conf.default")
 
 
-def sync(old=None):
+def sync():
     tag = config()["revision"]
     ver = tag.lstrip("v")
 
@@ -117,24 +135,82 @@ def sync(old=None):
     release_file.write_text(text)
     print(f"Feeds and release.yml follow {tag}")
 
-    # The release config may have changed in ways release.yml has to follow.
-    work.mkdir(parents=True, exist_ok=True)
-    diff = []
-    missing = work / "config-diff-missing.txt"
-    missing.unlink(missing_ok=True)
-    if old and old != tag:
+
+def release_files(old, targets):
+    # The release config may have changed in ways release.yml has to
+    # follow, and an image installs kmod-* packages from its target's kmods
+    # repository: wait for both for every target the overlays build.
+    tag = config()["revision"]
+    rows, missing, diffs = [], [], {}
+    # A target one overlay needs the release's kmods of and another not:
+    # check them.
+    own = {t.removesuffix(":own-kmods") for t in targets if t.endswith(":own-kmods")}
+    need = {t for t in targets if not t.endswith(":own-kmods")}
+    for t in sorted(own | need):
+        url = target_url(tag, t)
         try:
-            a = buildinfo(old, "config.buildinfo").splitlines()
-            b = buildinfo(tag, "config.buildinfo").splitlines()
+            new = fetch(f"{url}/config.buildinfo").splitlines()
         except urllib.error.HTTPError as e:
             if e.code != 404:
                 raise
-            print(f"config.buildinfo not published yet: {e.url}")
-            missing.write_text(f"{e.url}\n")
-        else:
-            diff = list(difflib.unified_diff(a, b, f"{old} config.buildinfo", f"{tag} config.buildinfo", lineterm=""))
-            print(f"config.buildinfo {old} -> {tag}: {len(diff)} diff lines")
-    (work / "config-diff.txt").write_text("\n".join(diff) + "\n" if diff else "")
+            new = None
+        kmods = published(f"{url}/kmods/") if t in need else None
+        rows.append((t, url, new is not None, kmods))
+        if new is None or kmods is False:
+            missing.append(t)
+            continue
+        if old and old != tag:
+            shared = [line for line in new if not target_option.search(line)]
+            before = [
+                line
+                for line in fetch(f"{target_url(old, t)}/config.buildinfo").splitlines()
+                if not target_option.search(line)
+            ]
+            diff = "\n".join(
+                difflib.unified_diff(before, shared, f"{old} config.buildinfo", f"{tag} config.buildinfo", lineterm="")
+            )
+            if diff:
+                diffs.setdefault(diff, []).append(t)
+
+    ok = lambda b: "own repository" if b is None else "✅" if b else "⏳ not yet"  # noqa: E731
+    lines = [
+        f"### OpenWrt `{tag}` on downloads.openwrt.org",
+        "",
+        "| Target | config.buildinfo | kmods |",
+        "|---|---|---|",
+    ]
+    lines += [f"| [`{t}`]({url}/) | {ok(b)} | {ok(k)} |" for t, url, b, k in rows]
+    lines.append("")
+    if missing:
+        lines += [
+            f"Not published yet for {', '.join(f'`{t}`' for t in missing)}: images of these targets couldn't "
+            "install kernel modules from the release. Run Check again (Actions > Check > Run workflow on this "
+            "branch) once they are; merging before then is up to you.",
+            "",
+        ]
+    if diffs:
+        lines += [
+            "Options shared by the targets (`CONFIG_TARGET_*` and `CONFIG_VERSION_REPO` left out) changed; "
+            "check whether `profiles/release.yml` has to follow:",
+            "",
+        ]
+        for diff, ts in diffs.items():
+            lines += [
+                f"<details><summary>{', '.join(f'<code>{t}</code>' for t in ts)}</summary>",
+                "",
+                "```diff",
+                diff,
+                "```",
+                "",
+                "</details>",
+                "",
+            ]
+    elif old and old != tag and not missing:
+        lines += ["The options shared by the targets didn't change from `" + old + "`.", ""]
+    report_file.parent.mkdir(parents=True, exist_ok=True)
+    report_file.write_text("\n".join(lines))
+    print("\n".join(lines))
+    return 1 if missing else 0
 
 
 def check_patches(old=None):
@@ -216,8 +292,10 @@ def check_patches(old=None):
 
 def main():
     cmd, args = (sys.argv[1], sys.argv[2:]) if len(sys.argv) > 1 else (None, [])
-    if cmd == "sync" and len(args) <= 1:
-        sync(*args)
+    if cmd == "sync" and not args:
+        sync()
+    elif cmd == "release-files" and len(args) >= 2:
+        sys.exit(release_files(args[0], args[1:]))
     elif cmd == "check-patches" and len(args) <= 1:
         sys.exit(check_patches(*args))
     else:
