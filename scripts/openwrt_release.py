@@ -208,32 +208,6 @@ def check_patches(old=None):
         ]
     lines += ["<details><summary>Patches</summary>", "", "| Patch | Result |", "|---|---|"]
     lines += [f"| `{n}` | {s} |" for n, s in rows] + ["", "</details>"]
-    missing = work / "config-diff-missing.txt"
-    if missing.is_file():
-        lines += [
-            "",
-            "### config.buildinfo changes",
-            "",
-            f"Not compared: downloads.openwrt.org doesn't have `{missing.read_text().strip()}` yet. "
-            "Re-run Verify once the release is published there to see whether `profiles/release.yml` "
-            "has to follow it. Until then the release's kmods repository may be missing too.",
-        ]
-    diff_file = work / "config-diff.txt"
-    if diff_file.is_file() and diff_file.read_text().strip():
-        lines += [
-            "",
-            "### config.buildinfo changes",
-            "",
-            "Check whether `profiles/release.yml` has to follow these:",
-            "",
-            "<details><summary>diff</summary>",
-            "",
-            "```diff",
-            diff_file.read_text().rstrip(),
-            "```",
-            "",
-            "</details>",
-        ]
     report_file.parent.mkdir(parents=True, exist_ok=True)
     report_file.write_text("\n".join(lines) + "\n")
     print("\n".join(lines))
