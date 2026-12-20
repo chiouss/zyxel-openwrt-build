@@ -1,18 +1,18 @@
 ---
-description: Standard OpenWrt feeds (GitHub mirrors), pinned to the revisions in v25.12.6 feeds.buildinfo
+description: Standard OpenWrt feeds (GitHub mirrors), pinned to the revisions in v25.12.7 feeds.conf.default
 feeds:
   - name: packages
     uri: https://github.com/openwrt/packages.git
-    revision: 093d551675b1119a06ef224d419905e8d6b2af1a
+    revision: 68f46d5b72031fee03fb43cce1ec09899c4e7dc2
   - name: luci
     uri: https://github.com/openwrt/luci.git
-    revision: 75a306df84a020c57a631ef5b4c02ace56d93387
+    revision: 4574ce50db23612dffab7edd4ea2c3ac4bdc72c6
   - name: routing
     uri: https://github.com/openwrt/routing.git
-    revision: 48c808034414a2112cf9d5261a20a320e8d0d170
+    revision: bfe1c696846e6c5bf69df97d155f639879cf9729
   - name: telephony
     uri: https://github.com/openwrt/telephony.git
-    revision: 2618106d5846a4a542fdf5809f0d3ed228ce439b
+    revision: c58ec5a6703966dcccb53d0919698c8aba3a9ef5
   - name: video
     uri: https://github.com/openwrt/video.git
     revision: 094bf58da6682f895255a35a84349a79dab4bf95
