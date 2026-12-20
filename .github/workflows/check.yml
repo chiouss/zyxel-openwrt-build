@@ -104,7 +104,17 @@ jobs:
             echo "OpenWrt \`${{ steps.rev.outputs.new }}\`$( [ "${{ steps.rev.outputs.old }}" != "${{ steps.rev.outputs.new }}" ] && echo " (from \`${{ steps.rev.outputs.old }}\`)")."
           } > "$report"
           diff_file=$OPENWRT_WORK/config-diff.txt
-          if [ -s "$diff_file" ]; then
+          missing=$OPENWRT_WORK/config-diff-missing.txt
+          if [ -s "$missing" ]; then
+            {
+              echo
+              echo "### config.buildinfo changes"
+              echo
+              echo "Not compared: downloads.openwrt.org doesn't have \`$(cat "$missing")\` yet. Run Check again"
+              echo "(Actions > Check > Run workflow on this branch) once it does, to see whether"
+              echo "\`profiles/release.yml\` has to follow it."
+            } >> "$report"
+          elif [ -s "$diff_file" ]; then
             {
               echo
               echo "### config.buildinfo changes"
