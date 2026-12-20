@@ -3,4 +3,4 @@
 # follow when Renovate moves their build/ submodule to that commit.
 repo: https://github.com/openwrt/openwrt.git
 branch: openwrt-25.12
-revision: v25.12.6
+revision: v25.12.7
